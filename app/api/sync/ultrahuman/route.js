@@ -1,21 +1,17 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase"
 
-export const maxDuration = 60 // allow up to 60s for the sync
+export const maxDuration = 60
 
-// Helper: get date in YYYY-MM-DD format
 const fmtDate = (d) => d.toISOString().split("T")[0]
 
-// Helper: safely pull a nested value, returns null if missing
-const pick = (obj, ...keys) => {
-  for (const k of keys) {
-    if (obj && obj[k] !== undefined && obj[k] !== null) return obj[k]
-  }
-  return null
-}
+// Safely get .object.value or .object[key]
+const val = (item, key = "value") => item?.object?.[key] ?? null
+
+// Convert seconds → hours, rounded to 2 decimals
+const toHours = (s) => (s == null ? null : Math.round((s / 3600) * 100) / 100)
 
 export async function GET(request) {
-  // ─── Auth check (so randos can't trigger your sync) ────────────────────
   const authHeader = request.headers.get("authorization")
   if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 })
@@ -27,79 +23,80 @@ export async function GET(request) {
     return NextResponse.json({ error: "missing env vars" }, { status: 500 })
   }
 
-  // ─── Sync last 7 days each run (catches any backfill / late data) ──────
-  const results = { sleep: 0, recovery: 0, activity: 0, errors: [] }
+  const results = { sleep: 0, recovery: 0, activity: 0, skipped: 0, errors: [] }
   const today = new Date()
 
-  for (let i = 0; i < 7; i++) {
+  // Sync last 14 days so you can backfill some history
+  for (let i = 0; i < 14; i++) {
     const d = new Date(today)
     d.setDate(d.getDate() - i)
     const date = fmtDate(d)
 
     try {
       const url = `https://partner.ultrahuman.com/api/v1/metrics?email=${encodeURIComponent(email)}&date=${date}`
-      const res = await fetch(url, {
-        headers: { Authorization: token }
-      })
+      const res = await fetch(url, { headers: { Authorization: token } })
 
       if (!res.ok) {
-        results.errors.push({ date, status: res.status, msg: await res.text() })
+        results.errors.push({ date, status: res.status, msg: (await res.text()).slice(0, 200) })
         continue
       }
 
       const data = await res.json()
-      // Log the structure once so we can see what comes back
-      if (i === 0) console.log("UH RAW SAMPLE:", JSON.stringify(data).slice(0, 2000))
-
-      // Ultrahuman returns a `data.metric_data` array. Each item has a `type` and `object`.
-      // Common types: sleep, recovery, hrv, heart_rate, steps, temp, movement, vo2_max, etc.
       const metrics = data?.data?.metric_data || []
       const byType = {}
-      for (const m of metrics) byType[m.type] = m.object
+      for (const m of metrics) byType[m.type] = m  // keep the whole item, not just .object
 
-      // ─── SLEEP ───────────────────────────────────────────────────────
-      const sleep = byType.sleep
-      if (sleep) {
+      // ─── SLEEP (note: capitalized "Sleep") ───────────────────────────
+      const sleepItem = byType.Sleep
+      const sleepObj = sleepItem?.object || {}
+      const hasSleep = Object.keys(sleepObj).length > 0
+
+      if (hasSleep) {
         const sleepRow = {
           date,
-          score: pick(sleep, "score", "sleep_score"),
-          total_hours: pick(sleep, "total_hours") ?? (pick(sleep, "total_duration") ? sleep.total_duration / 3600 : null),
-          deep_hours: pick(sleep, "deep_sleep_hours") ?? (pick(sleep, "deep_sleep") ? sleep.deep_sleep / 3600 : null),
-          rem_hours: pick(sleep, "rem_sleep_hours") ?? (pick(sleep, "rem_sleep") ? sleep.rem_sleep / 3600 : null),
-          light_hours: pick(sleep, "light_sleep_hours") ?? (pick(sleep, "light_sleep") ? sleep.light_sleep / 3600 : null),
-          hrv: pick(byType.hrv, "average", "avg_hrv") ?? pick(sleep, "avg_hrv"),
-          resting_hr: pick(byType.heart_rate, "resting_hr") ?? pick(sleep, "resting_hr"),
+          score: sleepObj.score ?? sleepObj.sleep_score ?? null,
+          total_hours: toHours(sleepObj.total_duration ?? sleepObj.total_sleep ?? sleepObj.duration),
+          deep_hours: toHours(sleepObj.deep_sleep ?? sleepObj.deep_sleep_duration),
+          rem_hours: toHours(sleepObj.rem_sleep ?? sleepObj.rem_sleep_duration),
+          light_hours: toHours(sleepObj.light_sleep ?? sleepObj.light_sleep_duration),
+          hrv: val(byType.avg_sleep_hrv) ?? val(byType.hrv),
+          resting_hr: val(byType.sleep_rhr) ?? val(byType.night_rhr),
         }
         const { error } = await supabaseAdmin.from("sleep").upsert(sleepRow, { onConflict: "date" })
         if (error) results.errors.push({ date, table: "sleep", err: error.message })
         else results.sleep++
+      } else {
+        results.skipped++
       }
 
       // ─── RECOVERY ────────────────────────────────────────────────────
-      const rec = byType.recovery || byType.recovery_index
-      if (rec) {
-        const recRow = {
+      const recScore = val(byType.recovery_index)
+      const moveScore = val(byType.movement_index)
+      if (recScore != null || moveScore != null) {
+        const { error } = await supabaseAdmin.from("recovery").upsert({
           date,
-          score: pick(rec, "score", "value"),
-          movement_index: pick(byType.movement_index, "score", "value"),
-          metabolic_score: pick(byType.metabolic_score, "score", "value"),
-        }
-        const { error } = await supabaseAdmin.from("recovery").upsert(recRow, { onConflict: "date" })
+          score: recScore,
+          movement_index: moveScore,
+          metabolic_score: val(byType.metabolic_score),
+        }, { onConflict: "date" })
         if (error) results.errors.push({ date, table: "recovery", err: error.message })
         else results.recovery++
       }
 
       // ─── ACTIVITY ────────────────────────────────────────────────────
-      const steps = byType.steps
-      const vo2 = byType.vo2_max
-      if (steps || vo2) {
-        const actRow = {
+      const stepsObj = byType.steps?.object || {}
+      const stepCount = stepsObj.value ?? stepsObj.total ?? stepsObj.count ?? null
+      const vo2 = val(byType.vo2_max)
+      const activeMin = val(byType.active_minutes)
+
+      if (stepCount != null || vo2 != null || activeMin != null) {
+        const { error } = await supabaseAdmin.from("activity").upsert({
           date,
-          steps: pick(steps, "total", "value", "count"),
-          active_calories: pick(steps, "active_calories"),
-          vo2_max: pick(vo2, "value", "score"),
-        }
-        const { error } = await supabaseAdmin.from("activity").upsert(actRow, { onConflict: "date" })
+          steps: stepCount,
+          active_calories: null, // not present in this response shape
+          vo2_max: vo2,
+          cardio_minutes: activeMin,
+        }, { onConflict: "date" })
         if (error) results.errors.push({ date, table: "activity", err: error.message })
         else results.activity++
       }
