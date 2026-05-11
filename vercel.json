@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/sync/ultrahuman",
+      "schedule": "0 13 * * *"
+    }
+  ]
+}
