@@ -46,23 +46,28 @@ export async function GET(request) {
       const byType = {}
       for (const m of metrics) byType[m.type] = m  // keep the whole item, not just .object
 
-      // ─── SLEEP (note: capitalized "Sleep") ───────────────────────────
-      const sleepItem = byType.Sleep
-      const sleepObj = sleepItem?.object || {}
-      const hasSleep = Object.keys(sleepObj).length > 0
+// Flatten {score: N} or {value: N} into N
+      const num = (v) => {
+        if (v == null) return null
+        if (typeof v === "number") return v
+        if (typeof v === "object") return v.score ?? v.value ?? null
+        return null
+      }
 
+      // SLEEP
+      const sleepObj = byType.Sleep?.object || {}
+      const hasSleep = Object.keys(sleepObj).length > 0
       if (hasSleep) {
-        const sleepRow = {
+        const { error } = await supabaseAdmin.from("sleep").upsert({
           date,
-          score: sleepObj.score ?? sleepObj.sleep_score ?? null,
-          total_hours: toHours(sleepObj.total_duration ?? sleepObj.total_sleep ?? sleepObj.duration),
-          deep_hours: toHours(sleepObj.deep_sleep ?? sleepObj.deep_sleep_duration),
-          rem_hours: toHours(sleepObj.rem_sleep ?? sleepObj.rem_sleep_duration),
-          light_hours: toHours(sleepObj.light_sleep ?? sleepObj.light_sleep_duration),
+          score: num(sleepObj.score) ?? num(sleepObj.sleep_score),
+          total_hours: toHours(num(sleepObj.total_duration) ?? num(sleepObj.total_sleep)),
+          deep_hours: toHours(num(sleepObj.deep_sleep) ?? num(sleepObj.deep_sleep_duration)),
+          rem_hours: toHours(num(sleepObj.rem_sleep) ?? num(sleepObj.rem_sleep_duration)),
+          light_hours: toHours(num(sleepObj.light_sleep) ?? num(sleepObj.light_sleep_duration)),
           hrv: val(byType.avg_sleep_hrv) ?? val(byType.hrv),
           resting_hr: val(byType.sleep_rhr) ?? val(byType.night_rhr),
-        }
-        const { error } = await supabaseAdmin.from("sleep").upsert(sleepRow, { onConflict: "date" })
+        }, { onConflict: "date" })
         if (error) results.errors.push({ date, table: "sleep", err: error.message })
         else results.sleep++
       } else {
